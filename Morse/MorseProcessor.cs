@@ -8,6 +8,7 @@ namespace SDRSharp.Morse
         private const int ResultBufferSize = 512;
         private const int MaxMorseSymbols = 8;
         private const int InitialAutoSpeedWpm = 20;
+        private const double MinimumAutoSpeedPulseDuration = 0.015;
         public const int MinimumSpeedWpm = 1;
         public const int MaximumSpeedWpm = 100;
         public const int WordSeparator = -1;
@@ -28,6 +29,9 @@ namespace SDRSharp.Morse
         private float _envelopeAlpha;
         private int _minimumDotSamples;
         private int _maximumDotSamples;
+        private int _minimumAutoSpeedPulseSamples;
+        private int _pendingAutoSpeedMarkSamples;
+        private bool _autoSpeedShortGapBeforeMark;
         private volatile int _dotSamples;
         private volatile int _autoSpeedMarkCount;
         private volatile int _autoSpeedValidCharacterCount;
@@ -163,9 +167,12 @@ namespace SDRSharp.Morse
                     }
                     _minimumDotSamples = (int)System.Math.Max(1, System.Math.Round(minimumDotSamples));
                     _maximumDotSamples = (int)System.Math.Max(_minimumDotSamples, System.Math.Round(maximumDotSamples));
+                    _minimumAutoSpeedPulseSamples = (int)System.Math.Max(1, System.Math.Round(sampleRate * MinimumAutoSpeedPulseDuration));
                     var initialSpeedWpm = _autoSpeed ? InitialAutoSpeedWpm : _speedWpm;
                     var dotSamples = (int)System.Math.Round(sampleRate * 1.2 / initialSpeedWpm);
                     _dotSamples = System.Math.Max(_minimumDotSamples, System.Math.Min(dotSamples, _maximumDotSamples));
+                    _pendingAutoSpeedMarkSamples = 0;
+                    _autoSpeedShortGapBeforeMark = false;
                     _autoSpeedMarkCount = 0;
                     _autoSpeedValidCharacterCount = 0;
                     _autoSpeedLocked = false;
@@ -175,6 +182,9 @@ namespace SDRSharp.Morse
                     _envelopeAlpha = 0;
                     _minimumDotSamples = 0;
                     _maximumDotSamples = 0;
+                    _minimumAutoSpeedPulseSamples = 0;
+                    _pendingAutoSpeedMarkSamples = 0;
+                    _autoSpeedShortGapBeforeMark = false;
                     _dotSamples = 0;
                     _autoSpeedMarkCount = 0;
                     _autoSpeedValidCharacterCount = 0;
@@ -213,8 +223,10 @@ namespace SDRSharp.Morse
             var characterGap = dotSamplesLocal * 3;
             var wordGap = dotSamplesLocal * 7;
             var maxMarkSamples = dotSamplesLocal * 5;
-            var minimumMarkSamples = System.Math.Max(1, _minimumDotSamples / 2);
             var autoSpeedMarkCount = _autoSpeedMarkCount;
+            var pendingAutoSpeedMarkSamples = _pendingAutoSpeedMarkSamples;
+            var autoSpeedShortGapBeforeMark = _autoSpeedShortGapBeforeMark;
+            var minimumAutoSpeedPulseSamples = _minimumAutoSpeedPulseSamples;
             var autoSpeedValidCharacterCount = _autoSpeedValidCharacterCount;
             var autoSpeedLocked = _autoSpeedLocked;
 
@@ -247,6 +259,32 @@ namespace SDRSharp.Morse
                 {
                     if (!isMark)
                     {
+                        if (autoSpeed && !autoSpeedLocked && pendingAutoSpeedMarkSamples > 0)
+                        {
+                            if (gapSamples >= minimumAutoSpeedPulseSamples)
+                            {
+                                var estimatedDotSamples = pendingAutoSpeedMarkSamples < dotSamplesLocal * 2 ? pendingAutoSpeedMarkSamples : pendingAutoSpeedMarkSamples / 3;
+                                estimatedDotSamples = System.Math.Max(_minimumDotSamples, System.Math.Min(estimatedDotSamples, _maximumDotSamples));
+                                dotSamplesLocal = (dotSamplesLocal * 3 + estimatedDotSamples) / 4;
+                                dotSamplesLocal = System.Math.Max(_minimumDotSamples, System.Math.Min(dotSamplesLocal, _maximumDotSamples));
+                                _dotSamples = dotSamplesLocal;
+                                if (autoSpeedMarkCount < 3)
+                                {
+                                    autoSpeedMarkCount++;
+                                    _autoSpeedMarkCount = autoSpeedMarkCount;
+                                }
+                                dashThreshold = dotSamplesLocal * 2;
+                                characterGap = dotSamplesLocal * 3;
+                                wordGap = dotSamplesLocal * 7;
+                                maxMarkSamples = dotSamplesLocal * 5;
+                                pendingAutoSpeedMarkSamples = 0;
+                                autoSpeedShortGapBeforeMark = false;
+                            }
+                            else
+                            {
+                                autoSpeedShortGapBeforeMark = true;
+                            }
+                        }
                         isMark = true;
                         markSamples = 0;
                         gapSamples = 0;
@@ -267,23 +305,25 @@ namespace SDRSharp.Morse
                         morseBits = (morseBits << 1) | (markSamples >= dashThreshold ? 1 : 0);
                         morseLength++;
                     }
-                    if (autoSpeed && !autoSpeedLocked && markSamples >= minimumMarkSamples)
+                    if (autoSpeed && !autoSpeedLocked && markSamples >= minimumAutoSpeedPulseSamples)
                     {
-                        var estimatedDotSamples = markSamples < dotSamplesLocal * 2 ? markSamples : markSamples / 3;
-                        estimatedDotSamples = System.Math.Max(_minimumDotSamples, System.Math.Min(estimatedDotSamples, _maximumDotSamples));
-                        dotSamplesLocal = (dotSamplesLocal * 3 + estimatedDotSamples) / 4;
-                        dotSamplesLocal = System.Math.Max(_minimumDotSamples, System.Math.Min(dotSamplesLocal, _maximumDotSamples));
-                        _dotSamples = dotSamplesLocal;
-                        if (autoSpeedMarkCount < 3)
+                        if (autoSpeedShortGapBeforeMark && pendingAutoSpeedMarkSamples > 0)
                         {
-                            autoSpeedMarkCount++;
-                            _autoSpeedMarkCount = autoSpeedMarkCount;
+                            if (markSamples > _maximumDotSamples - pendingAutoSpeedMarkSamples)
+                            {
+                                pendingAutoSpeedMarkSamples = _maximumDotSamples;
+                            }
+                            else
+                            {
+                                pendingAutoSpeedMarkSamples += markSamples;
+                            }
                         }
-                        dashThreshold = dotSamplesLocal * 2;
-                        characterGap = dotSamplesLocal * 3;
-                        wordGap = dotSamplesLocal * 7;
-                        maxMarkSamples = dotSamplesLocal * 5;
+                        else
+                        {
+                            pendingAutoSpeedMarkSamples = markSamples;
+                        }
                     }
+                    autoSpeedShortGapBeforeMark = false;
                     gapSamples = 0;
                 }
                 else if (morseLength > 0 || letterFinalized)
@@ -337,6 +377,8 @@ namespace SDRSharp.Morse
             _morseLength = morseLength;
             _letterFinalized = letterFinalized;
             _wordSpaceEmitted = wordSpaceEmitted;
+            _pendingAutoSpeedMarkSamples = pendingAutoSpeedMarkSamples;
+            _autoSpeedShortGapBeforeMark = autoSpeedShortGapBeforeMark;
         }
 
         public bool TryReadResult(out int result)
